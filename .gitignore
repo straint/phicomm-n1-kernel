@@ -1,0 +1,8 @@
+/build/
+/out/
+/src/
+/toolchains/
+*.tmp
+*.orig
+*.rej
+*~

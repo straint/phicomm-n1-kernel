@@ -1,0 +1,192 @@
+name: Build & Release Kernel
+
+on:
+  schedule:
+    # Daily check at 02:20 UTC (10:20 UTC+8); skips in ~5s if Release already exists
+    - cron: '20 2 * * *'
+  workflow_dispatch:
+    inputs:
+      kver:
+        description: 'Kernel version (latest, mainline, next, x.y.z, x.y-rcN, or next-YYYYMMDD)'
+        required: false
+        default: 'latest'
+        type: string
+      localversion:
+        description: 'Kernel LOCALVERSION suffix (allowed: A-Z a-z 0-9 . _ + -; leave empty to use -N1)'
+        required: false
+        default: '-N1'
+        type: string
+      publish_release:
+        description: 'Publish artifacts to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+      force_rebuild:
+        description: 'Rebuild and replace all Release assets even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-release-${{ inputs.kver || 'latest' }}-${{ inputs.localversion || '-N1' }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build, Verify & Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve target kernel & check existing Release
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQ_KVER: ${{ inputs.kver || 'latest' }}
+          REQ_LOCALVERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.localversion || '-N1' }}
+          PUBLISH_IN: ${{ github.event_name == 'schedule' && 'true' || inputs.publish_release }}
+          FORCE_IN: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REQ_LOCALVERSION}" =~ ^[A-Za-z0-9._+-]*$ ]]; then
+            echo "ERROR: Invalid localversion '${REQ_LOCALVERSION}' (allowed characters: A-Z a-z 0-9 . _ + -)" >&2
+            exit 1
+          fi
+          eval "$(COMMON_RESOLVE_REMOTE_KRELEASE=1 KVER="${REQ_KVER}" LOCALVERSION="${REQ_LOCALVERSION}" bash -c 'source ./scripts/common.sh && printf "RESOLVED_KVER=%q\nKMAJOR=%q\nKRELEASE=%q\n" "$KVER" "$KMAJOR" "$KRELEASE"')"
+          RESOLVED_TC_VER="$(COMMON_SKIP_KVER=1 bash -c 'source ./scripts/common.sh && query_remote_latest_toolchain_ver')"
+          if [ -z "${RESOLVED_TC_VER}" ]; then
+            echo "ERROR: Failed to resolve latest kernel.org crosstool version" >&2
+            exit 1
+          fi
+          TAG="v${KRELEASE}"
+
+          {
+            echo "kver=${RESOLVED_KVER}"
+            echo "kmajor=${KMAJOR}"
+            echo "localversion=${REQ_LOCALVERSION}"
+            echo "krelease=${KRELEASE}"
+            echo "tag=${TAG}"
+            echo "toolchain_ver=${RESOLVED_TC_VER}"
+            echo "publish_release=${PUBLISH_IN}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [ "${FORCE_IN}" != "true" ] && gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "=== GitHub Release ${TAG} already exists; skipping build ==="
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "=== Target kernel ${KRELEASE} (${TAG}) queued for build ==="
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore & persist cross-compile toolchain
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: toolchains
+          key: toolchain-kernel.org-${{ steps.gate.outputs.toolchain_ver }}-ccache-4.14.4-x86_64
+
+      - name: Install toolchain & validate repository
+        if: steps.gate.outputs.should_build == 'true'
+        env:
+          TOOLCHAIN_VER: ${{ steps.gate.outputs.toolchain_ver }}
+        run: |
+          make deps TOOLCHAIN_VER="${TOOLCHAIN_VER}" KEEP_TOOLCHAIN_TARBALL=0 CCACHE=1
+          make check
+
+      - name: Restore & persist ccache
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-arm64-korg-${{ steps.gate.outputs.toolchain_ver }}-${{ steps.gate.outputs.kmajor }}-${{ steps.gate.outputs.kver }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-arm64-korg-${{ steps.gate.outputs.toolchain_ver }}-${{ steps.gate.outputs.kmajor }}-${{ steps.gate.outputs.kver }}-
+            ccache-arm64-korg-${{ steps.gate.outputs.toolchain_ver }}-${{ steps.gate.outputs.kmajor }}-
+            ccache-arm64-korg-${{ steps.gate.outputs.toolchain_ver }}-
+
+      - name: Configure ccache
+        if: steps.gate.outputs.should_build == 'true'
+        run: |
+          ccache --max-size=1G
+          ccache --zero-stats
+
+      - name: Build, package .deb & run 7-stage verification
+        id: build
+        if: steps.gate.outputs.should_build == 'true'
+        env:
+          KVER: ${{ steps.gate.outputs.kver }}
+          LOCALVERSION: ${{ steps.gate.outputs.localversion }}
+          TOOLCHAIN_VER: ${{ steps.gate.outputs.toolchain_ver }}
+          KBUILD_BUILD_USER: actions
+          KBUILD_BUILD_HOST: ubuntu
+        run: |
+          set -euo pipefail
+          make all \
+            KVER="${KVER}" \
+            LOCALVERSION="${LOCALVERSION}" \
+            TOOLCHAIN_VER="${TOOLCHAIN_VER}" \
+            CCACHE=1
+          BUILT_KRELEASE="$(COMMON_ALLOW_OFFLINE_KVER=1 bash -c 'source ./scripts/common.sh && printf "%s" "$KRELEASE"')"
+          echo "krelease=${BUILT_KRELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${BUILT_KRELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload build artifacts
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ steps.build.outputs.krelease }}-arm64
+          path: out/${{ steps.build.outputs.krelease }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.gate.outputs.should_build == 'true' && steps.gate.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KRELEASE: ${{ steps.build.outputs.krelease }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT="out/${KRELEASE}"
+          DEB="linux-image-${KRELEASE}_arm64.deb"
+          NOTES="$(mktemp)"
+
+          {
+            echo "## Mainline Linux \`${KRELEASE}\` for Phicomm N1 (Amlogic S905D / ARM64)"
+            echo ""
+            echo "### Quick Install on Phicomm N1 (Armbian / Debian)"
+            echo "\`\`\`bash"
+            echo "sudo dpkg -i ${DEB}"
+            echo "sudo reboot"
+            echo "\`\`\`"
+            echo ""
+            echo "### SHA256SUMS"
+            echo "\`\`\`text"
+            cat "${OUT}/SHA256SUMS"
+            echo "\`\`\`"
+          } > "${NOTES}"
+
+          shopt -s nullglob
+          ASSETS=("${OUT}"/*)
+          shopt -u nullglob
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            # force_rebuild: drop every existing asset first so renamed/removed files don't linger
+            while IFS= read -r asset; do
+              [ -n "${asset}" ] || continue
+              echo "Deleting stale asset: ${asset}"
+              gh release delete-asset "${TAG}" "${asset}" --yes
+            done < <(gh release view "${TAG}" --json assets --jq '.assets[].name')
+            gh release upload "${TAG}" "${ASSETS[@]}"
+            gh release edit "${TAG}" --title "Linux ${KRELEASE} for Phicomm N1" --notes-file "${NOTES}"
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "Linux ${KRELEASE} for Phicomm N1" \
+              --notes-file "${NOTES}"
+          fi
+          rm -f "${NOTES}"

@@ -1,0 +1,5 @@
+# Scripts share state via `source scripts/common.sh`; follow those sources.
+source-path=SCRIPTDIR
+external-sources=true
+# Variables defined in common.sh/assertions.sh are consumed by the sourcing scripts.
+disable=SC2034

@@ -1,0 +1,30 @@
+From: Phicomm N1 Kernel Builder <local@build>
+Subject: [PATCH] arm64: dts: amlogic: phicomm-n1: disable absent SD slot and IR
+
+Phicomm N1 inherits from meson-gxl-s905d-p230.dts / meson-gx-p23x-q20x.dtsi,
+which enable sd_emmc_b (MicroSD card slot with card-detect GPIO) and ir
+(infrared receiver). Neither peripheral exists on Phicomm N1 hardware.
+
+Disable both nodes to avoid unnecessary card-detect polling and phantom
+hardware initialization. Note that external_phy in meson-gxl-s905d-p230.dts
+already includes eee-broken-1000t and amlogic,tx-delay-ns = <2> upstream in
+Linux 7.3.8.
+
+---
+ arch/arm64/boot/dts/amlogic/meson-gxl-s905d-phicomm-n1.dts | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/arch/arm64/boot/dts/amlogic/meson-gxl-s905d-phicomm-n1.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-gxl-s905d-phicomm-n1.dts
+@@ -48,3 +48,11 @@
+ &usb {
+ 	dr_mode = "host";
+ };
++
++&sd_emmc_b {
++	status = "disabled";
++};
++
++&ir {
++	status = "disabled";
++};

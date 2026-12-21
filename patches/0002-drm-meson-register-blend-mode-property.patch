@@ -1,0 +1,23 @@
+From: Phicomm N1 Kernel Builder <local@build>
+Subject: [PATCH] drm/meson: register premultiplied blend mode property on primary plane
+
+meson_primary_plane exposes alpha formats (DRM_FORMAT_ARGB8888 / ABGR8888),
+which triggers a DRM mode config validation warning in Linux 7.x when no
+blend mode property is registered. Register DRM_MODE_BLEND_PREMULTI to match
+the default hardware OSD blending behavior.
+
+---
+ drivers/gpu/drm/meson/meson_plane.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/drivers/gpu/drm/meson/meson_plane.c
++++ b/drivers/gpu/drm/meson/meson_plane.c
+@@ -565,6 +565,8 @@ int meson_plane_create(struct meson_drm *priv)
+ 
+ 	/* For now, OSD Primary plane is always on the front */
+ 	drm_plane_create_zpos_immutable_property(plane, 1);
++	drm_plane_create_blend_mode_property(plane,
++					     BIT(DRM_MODE_BLEND_PREMULTI));
+ 
+ 	priv->primary_plane = plane;
+ 
